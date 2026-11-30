@@ -219,6 +219,14 @@ func (s *Sidecar) Run(ctx context.Context) error {
 			}
 		}
 
+		if shutdown, ok := s.ProviderConfig.(interface{ shutdown(context.Context) error }); ok {
+			ctxWtoIMDS, cancelWtoIMDS := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancelWtoIMDS()
+			if err := shutdown.shutdown(ctxWtoIMDS); err != nil {
+				return err
+			}
+		}
+
 		ctxWto2, cancelWto2 := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancelWto2()
 		if err := opsSrv.Shutdown(ctxWto2); err != nil {

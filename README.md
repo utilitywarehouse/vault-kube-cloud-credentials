@@ -267,11 +267,28 @@ choose a profile with `AWS_PROFILE`. Set `-disable-http` (or
   after the last segment of its ARN. If two roles have the same name, the
   sidecar adds the account ID or the role's position in the list to keep the
   names unique.
+- **IMDS mode:** for workloads that cannot run `sh` and `cat`, set `-aws-imds`
+  (or `VKCC_AWS_IMDS=true`). IMDS mode reuses `-listen-address` (or
+  `VKCC_LISTEN_ADDRESS`), which must be an IPv4 loopback address, and starts one
+  listener per role on successive loopback IPs at the same port: for example
+  `127.0.0.1:8098`, `127.0.0.2:8098`, and so on. This avoids the operational
+  port and the credentials HTTP port. The sidecar writes `config` with
+  `ec2_metadata_service_endpoint` for each profile instead of credential files.
+  The workload points `AWS_CONFIG_FILE` at `<dir>/config` and selects a profile
+  with `AWS_PROFILE`; no `sh` or `cat` is needed. The sidecar requires
+  `VKCC_AWS_CREDENTIALS_DIR`, binds only to loopback, and requires an IMDSv2
+  token on credential requests. IMDS mode disables the credentials HTTP server.
+  Do not set `AWS_EC2_METADATA_DISABLED` in these workloads, and set
+  `AWS_SDK_LOAD_CONFIG=1` for Go SDK v1. A role-list change only adds or removes
+  listeners and rewrites the config; existing roles keep their addresses. Restart
+  the workload to pick up added or removed profiles.
 - **Setup:** the sidecar needs write access to `VKCC_AWS_CREDENTIALS_DIR`; the
-  workload needs read access. The files are mode `0640`, so set `fsGroup` on the
-  workload. `AWS_CONFIG_FILE` overrides any config file the workload already
-  has. The workload image needs `sh` and `cat` to run `credential_process`. If
-  you use boto3, set `AWS_DEFAULT_REGION`. Keep the Vault TTL above 25 minutes.
+  workload needs read access. The files are mode `0644` and the volume is
+  pod-local, so every container can read them; `fsGroup` is not required.
+  `AWS_CONFIG_FILE` overrides any config file the workload already has. The
+  workload image needs `sh` and `cat` to run `credential_process`, unless it
+  uses IMDS mode. If you use boto3, set `AWS_DEFAULT_REGION`. Keep the Vault TTL
+  above 25 minutes.
 
 ### GitHub
 

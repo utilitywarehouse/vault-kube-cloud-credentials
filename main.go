@@ -22,6 +22,7 @@ var (
 	flagSidecarListenAddr          = sidecarCommand.String("listen-address", envOr("VKCC_LISTEN_ADDRESS", "127.0.0.1:8098"), "Listen address")
 	flagSidecarOpsAddr             = sidecarCommand.String("operational-address", envOr("VKCC_OPERATIONAL_ADDRESS", ":8099"), "Listen address for operational status endpoints")
 	flagSidecarDisableHTTP         = sidecarCommand.Bool("disable-http", envBool("VKCC_DISABLE_HTTP"), "Do not serve credentials over HTTP (aws provider with VKCC_AWS_CREDENTIALS_DIR only)")
+	flagSidecarAWSIMDS             = sidecarCommand.Bool("aws-imds", envBool("VKCC_AWS_IMDS"), "Use AWS IMDS emulation on the listen address (aws provider with VKCC_AWS_CREDENTIALS_DIR only)")
 	flagSidecarVaultRole           = sidecarCommand.String("vault-role", os.Getenv("VKCC_VAULT_ROLE"), "Must be in the format: `<prefix>_<provider>_<namespace>_<service-account>` (github: `<prefix>_github_<permission-set>`)")
 	flagSidecarVaultStaticAccount  = sidecarCommand.String("vault-static-account", os.Getenv("VKCC_VAULT_STATIC_ACCOUNT"), "Must be in the format: `<prefix>_<provider>_<namespace>_<service-account>`")
 	flagSidecarSecretType          = sidecarCommand.String("secret-type", envOr("VKCC_SECRET_TYPE", "access_token"), "Secret type (one of 'service_account_key' or 'access_token')")
@@ -161,6 +162,11 @@ func main() {
 			sidecarProvider = provider
 		}
 
+		if *flagSidecarAWSIMDS && sidecarProvider != "aws" {
+			log.Error(nil, "'aws-imds' requires the aws provider.")
+			os.Exit(1)
+		}
+
 		// Each provider takes its kubernetes auth role from one of these flags,
 		// so each case checks the flag it uses before building anything from it.
 		var pc sidecar.ProviderConfig
@@ -169,12 +175,27 @@ func main() {
 		case "aws":
 			mustBeSet("vault-role", *flagSidecarVaultRole, sidecarProvider)
 
-			pc = &sidecar.AWSProviderConfig{
+			credentialsDir := os.Getenv("VKCC_AWS_CREDENTIALS_DIR")
+			awsConfig := &sidecar.AWSProviderConfig{
 				Path:           "aws",
 				RoleArn:        "",
 				Role:           *flagSidecarVaultRole,
-				CredentialsDir: os.Getenv("VKCC_AWS_CREDENTIALS_DIR"),
+				CredentialsDir: credentialsDir,
 			}
+
+			if *flagSidecarAWSIMDS {
+				if credentialsDir == "" {
+					log.Error(nil, "'aws-imds' requires 'VKCC_AWS_CREDENTIALS_DIR'.")
+					os.Exit(1)
+				}
+				if err := sidecar.ValidateAWSIMDSAddress(*flagSidecarListenAddr); err != nil {
+					log.Error(err, "'aws-imds' requires a loopback -listen-address")
+					os.Exit(1)
+				}
+				awsConfig.IMDSAddress = *flagSidecarListenAddr
+			}
+
+			pc = awsConfig
 			kubeAuthRole = *flagSidecarVaultRole
 		case "gcp":
 			mustBeSet("vault-static-account", *flagSidecarVaultStaticAccount, sidecarProvider)
@@ -236,7 +257,7 @@ func main() {
 			OpsAddress:     *flagSidecarOpsAddr,
 			ProviderConfig: pc,
 			TokenPath:      *flagSidecarKubeTokenPath,
-			DisableHTTP:    *flagSidecarDisableHTTP,
+			DisableHTTP:    *flagSidecarDisableHTTP || *flagSidecarAWSIMDS,
 		}
 
 		s, err := sidecar.New(sidecarConfig)

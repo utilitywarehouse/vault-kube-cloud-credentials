@@ -61,12 +61,17 @@ type AWSProviderConfig struct {
 	Role    string
 
 	CredentialsDir string
+	IMDSAddress    string
 
 	mu         sync.RWMutex
 	creds      *AWSCredentials
 	roleStates map[string]awsRoleState
 	knownArns  []string
 	profiles   []string
+
+	imdsMu         sync.Mutex
+	imdsServers    map[string]*http.Server
+	imdsNextOffset int
 }
 
 type awsRoleState struct {
@@ -124,6 +129,10 @@ func (apc *AWSProviderConfig) renew(ctx context.Context, client *vault.Client) (
 	apc.creds = next[roleArns[0]].creds
 	apc.roleStates = next
 	apc.mu.Unlock()
+
+	if err := apc.ensureIMDSServers(roleArns); err != nil {
+		firstErr = errors.Join(firstErr, err)
+	}
 
 	if err := apc.writeCredentialFiles(roleArns, next); err != nil {
 		firstErr = errors.Join(firstErr, err)
@@ -233,6 +242,10 @@ func (apc *AWSProviderConfig) nextRetry() (time.Duration, bool) {
 func (apc *AWSProviderConfig) writeCredentialFiles(roleArns []string, roleStates map[string]awsRoleState) error {
 	if apc.CredentialsDir == "" {
 		return nil
+	}
+
+	if apc.IMDSAddress != "" {
+		return apc.writeIMDSConfig(roleArns)
 	}
 
 	names := awsProfileNames(roleArns)
