@@ -165,19 +165,7 @@ func (s *Sidecar) Run(ctx context.Context) error {
 		r := mux.NewRouter()
 		s.ProviderConfig.setupEndpoints(r)
 
-		// Instrument the handler with logging and metrics
-		ir := instrumentHandlerLogging(
-			promhttp.InstrumentHandlerInFlight(promRequestsInFlight,
-				promhttp.InstrumentHandlerDuration(promRequestsDuration,
-					promhttp.InstrumentHandlerCounter(promRequests,
-						promhttp.InstrumentHandlerResponseSize(promResponseSize,
-							promhttp.InstrumentHandlerRequestSize(promRequestSize, r),
-						),
-					),
-				),
-			),
-		)
-		providerSrv.Handler = ir
+		providerSrv.Handler = instrumentHandler(r)
 	}
 
 	go func() {
@@ -316,6 +304,21 @@ type responseLogger struct {
 func (rl *responseLogger) WriteHeader(code int) {
 	rl.code = code
 	rl.ResponseWriter.WriteHeader(code)
+}
+
+// instrumentHandler wraps a http.Handler with logging and metrics.
+func instrumentHandler(next http.Handler) http.Handler {
+	return instrumentHandlerLogging(
+		promhttp.InstrumentHandlerInFlight(promRequestsInFlight,
+			promhttp.InstrumentHandlerDuration(promRequestsDuration,
+				promhttp.InstrumentHandlerCounter(promRequests,
+					promhttp.InstrumentHandlerResponseSize(promResponseSize,
+						promhttp.InstrumentHandlerRequestSize(promRequestSize, next),
+					),
+				),
+			),
+		),
+	)
 }
 
 // instrumentHandlerLogging wraps a http.Handler with logging

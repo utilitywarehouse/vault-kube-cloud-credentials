@@ -251,11 +251,13 @@ and the workload does not need `sh` or `cat`. Point the workload at
   Put a comma between ARNs. A comma starts a new ARN only when the next part
   begins with `arn:`, so commas inside a role name still work. The first ARN is
   the default role: when HTTP is enabled, `GET /credentials` serves only that
-  role, and in IMDS mode the generated profiles include every role that has
-  credentials. If a secondary role fails, the sidecar keeps serving the default
-  role and the other profiles. It retries the failed role within 3 minutes, or
-  sooner if its credentials expire, and keeps serving any previous credentials
-  until they expire.
+  role, and in IMDS mode the generated profiles include every role with an
+  active listener. A role without usable credentials returns 503 until it
+  recovers. If a secondary role fails, the sidecar keeps serving the default
+  role and the other profiles. It retries credential failures within 3 minutes,
+  or sooner if its credentials expire, and keeps serving any previous
+  credentials until they expire. A failed listener is retried on the next
+  renewal.
   Roll the operator out before the sidecar. Until its policy can read
   `aws/roles/<name>`, the sidecar can't discover the ARNs. A role with one ARN
   still works: the sidecar falls back to Vault's default credentials. A role

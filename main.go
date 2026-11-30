@@ -68,6 +68,8 @@ func envBool(key string) bool {
 	return envOr(key, "false") == "true"
 }
 
+// validateAWSIMDSConfig rejects flag combinations that would leave an app
+// without usable AWS credentials or profiles.
 func validateAWSIMDSConfig(credentialsDir string, imds bool, listenAddr string) error {
 	if !imds {
 		if credentialsDir != "" {

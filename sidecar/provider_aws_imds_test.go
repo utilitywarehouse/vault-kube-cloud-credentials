@@ -251,6 +251,82 @@ func TestEnsureIMDSServersOnePerRole(t *testing.T) {
 	}
 }
 
+func TestEnsureIMDSServersSkipsFailedSecondary(t *testing.T) {
+	const (
+		primaryArn   = "arn:aws:iam::123456789012:role/primary"
+		secondaryArn = "arn:aws:iam::123456789012:role/secondary"
+	)
+
+	basePort := freeTCPPort(t)
+	blocked, err := net.Listen("tcp", fmt.Sprintf("127.0.0.2:%d", basePort))
+	if err != nil {
+		t.Fatalf("blocking secondary address: %v", err)
+	}
+	t.Cleanup(func() { _ = blocked.Close() })
+
+	apc := &AWSProviderConfig{
+		CredentialsDir: t.TempDir(),
+		IMDSAddress:    fmt.Sprintf("127.0.0.1:%d", basePort),
+	}
+	if err := apc.ensureIMDSServers([]string{primaryArn, secondaryArn}); err != nil {
+		t.Fatalf("ensureIMDSServers: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := apc.shutdown(context.Background()); err != nil {
+			t.Errorf("shutdown: %v", err)
+		}
+	})
+
+	if _, ok := apc.imdsServers[primaryArn]; !ok {
+		t.Error("primary listener was not started")
+	}
+	if _, ok := apc.imdsServers[secondaryArn]; ok {
+		t.Error("secondary listener unexpectedly started")
+	}
+
+	if err := apc.writeIMDSConfig([]string{primaryArn, secondaryArn}); err != nil {
+		t.Fatalf("writeIMDSConfig: %v", err)
+	}
+	config, err := os.ReadFile(filepath.Join(apc.CredentialsDir, "config"))
+	if err != nil {
+		t.Fatalf("reading config: %v", err)
+	}
+	if !strings.Contains(string(config), "[profile default]") {
+		t.Errorf("config = %q, want default profile", config)
+	}
+	if strings.Contains(string(config), fmt.Sprintf("127.0.0.2:%d", basePort)) {
+		t.Errorf("config = %q, want failed secondary omitted", config)
+	}
+	if strings.Contains(string(config), "[profile secondary]") {
+		t.Errorf("config = %q, want failed secondary profile omitted", config)
+	}
+}
+
+func TestEnsureIMDSServersFailsWhenDefaultListenerFails(t *testing.T) {
+	const (
+		primaryArn   = "arn:aws:iam::123456789012:role/primary"
+		secondaryArn = "arn:aws:iam::123456789012:role/secondary"
+	)
+
+	basePort := freeTCPPort(t)
+	blocked, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", basePort))
+	if err != nil {
+		t.Fatalf("blocking default address: %v", err)
+	}
+	t.Cleanup(func() { _ = blocked.Close() })
+
+	apc := &AWSProviderConfig{
+		CredentialsDir: t.TempDir(),
+		IMDSAddress:    fmt.Sprintf("127.0.0.1:%d", basePort),
+	}
+	if err := apc.ensureIMDSServers([]string{primaryArn, secondaryArn}); err == nil {
+		t.Fatal("ensureIMDSServers succeeded with a failed default listener")
+	}
+	if len(apc.imdsServers) != 0 {
+		t.Errorf("started %d listeners, want 0", len(apc.imdsServers))
+	}
+}
+
 func TestEnsureIMDSServerEmptyRole(t *testing.T) {
 	basePort := freeTCPPort(t)
 	apc := &AWSProviderConfig{
