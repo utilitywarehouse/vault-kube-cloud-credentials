@@ -49,8 +49,8 @@ const (
 
 var awsProfileNameInvalidChars = regexp.MustCompile(`[^a-zA-Z0-9_+=.@-]`)
 
-// AWSProviderConfig provides methods that allow the sidecar to retrieve and
-// serve AWS credentials from vault for the given configuration
+// AWSProviderConfig renews AWS credentials from Vault and serves them over the
+// container-credentials HTTP endpoint or per-role IMDS listeners.
 type AWSProviderConfig struct {
 	Path    string
 	RoleArn string
@@ -75,8 +75,9 @@ type awsRoleState struct {
 	retryPending bool // a secondary role is waiting for its retry; renewAt is the retry time
 }
 
-// renew retrieves credentials from vault for the secret indicated in
-// the configuration
+// renew refreshes the roles that are due and returns the shortest remaining
+// credential lifetime so the sidecar schedules its next pass before any role
+// expires.
 func (apc *AWSProviderConfig) renew(ctx context.Context, client *vault.Client) (time.Duration, error) {
 	roleArns, err := apc.roleArns(ctx, client)
 	if err != nil {
@@ -84,8 +85,8 @@ func (apc *AWSProviderConfig) renew(ctx context.Context, client *vault.Client) (
 	}
 
 	if len(roleArns) == 0 {
-		// Old operator policy: no ARNs are discoverable, but Vault can still
-		// return its default credentials when no role_arn is requested.
+		// Without permission to read role_arns, Vault can still return its
+		// default credentials when the request omits role_arn.
 		roleArns = []string{""}
 	}
 
@@ -95,7 +96,8 @@ func (apc *AWSProviderConfig) renew(ctx context.Context, client *vault.Client) (
 	previous := apc.roleStates
 	apc.mu.RUnlock()
 
-	// Build a fresh snapshot for the current role list; the previous map stays untouched.
+	// Build the next state map before swapping it in so concurrent readers only
+	// see complete snapshots.
 	next := make(map[string]awsRoleState, len(roleArns))
 
 	var firstErr error
@@ -128,10 +130,13 @@ func (apc *AWSProviderConfig) renew(ctx context.Context, client *vault.Client) (
 	return earliestExpiry(next, now), firstErr
 }
 
+// renewRole returns the state for one role. It reuses a still-valid credential
+// until its scheduled refresh; a default failure returns an error so Run can
+// back off, while a secondary failure keeps retryPending for nextRetry.
 func (apc *AWSProviderConfig) renewRole(ctx context.Context, client *vault.Client, roleArn string, prevState awsRoleState, isDefault bool, now time.Time) (awsRoleState, error) {
 	if isDefault && prevState.retryPending {
-		// A role that was a failed secondary may have become the default.
-		// Default retries are paced by Run, not by the secondary timer.
+		// A failed secondary can become the default after a role reorder.
+		// Run paces default retries, so clear the secondary retry timer.
 		prevState.retryPending = false
 		prevState.renewAt = time.Time{}
 	}
@@ -168,6 +173,8 @@ func (apc *AWSProviderConfig) renewRole(ctx context.Context, client *vault.Clien
 	return awsRoleState{creds: kept, renewAt: retry, retryPending: true}, nil
 }
 
+// earliestExpiry returns the shortest remaining lifetime so Run wakes before
+// any role's credentials expire.
 func earliestExpiry(roleStates map[string]awsRoleState, now time.Time) time.Duration {
 	var leaseDuration time.Duration
 	haveCreds := false
@@ -188,6 +195,8 @@ func earliestExpiry(roleStates map[string]awsRoleState, now time.Time) time.Dura
 	return leaseDuration
 }
 
+// invalidate resets the renewal schedule after Vault issues a new login token,
+// because the old token's leases are revoked.
 func (apc *AWSProviderConfig) invalidate() {
 	apc.mu.Lock()
 	// Replace rather than mutate: renew may still be holding the previous map
@@ -226,6 +235,8 @@ func (apc *AWSProviderConfig) nextRetry() (time.Duration, bool) {
 	return max(time.Until(next), 0), true
 }
 
+// awsProfileNames assigns a unique shared-config profile name to each role.
+// When names collide, the account ID or list position keeps them distinct.
 func awsProfileNames(roleArns []string) map[string]string {
 	if len(roleArns) == 1 && roleArns[0] == "" {
 		return map[string]string{"": "default"}
@@ -284,6 +295,9 @@ func sanitiseProfileName(name string) string {
 	return awsProfileNameInvalidChars.ReplaceAllString(name, "-")
 }
 
+// roleArns returns the ARNs the Vault role allows. If the policy cannot read
+// the list, it returns no ARNs so renew can ask Vault for its default
+// credentials.
 func (apc *AWSProviderConfig) roleArns(ctx context.Context, client *vault.Client) ([]string, error) {
 	if apc.RoleArn != "" {
 		return []string{apc.RoleArn}, nil
@@ -324,6 +338,8 @@ func vaultPermissionDenied(err error) bool {
 	return errors.As(err, &responseErr) && responseErr.StatusCode == http.StatusForbidden
 }
 
+// readRoleArns reads the role_arns list from Vault. A missing list means the
+// Vault role expects requests without role_arn.
 func (apc *AWSProviderConfig) readRoleArns(ctx context.Context, client *vault.Client) ([]string, error) {
 	secret, err := client.Logical().ReadWithContext(ctx, apc.Path+"/roles/"+apc.Role)
 	if err != nil || secret == nil {
@@ -353,7 +369,7 @@ func (apc *AWSProviderConfig) readRoleArns(ctx context.Context, client *vault.Cl
 }
 
 func (apc *AWSProviderConfig) readCredentials(ctx context.Context, client *vault.Client, roleArn string) (*AWSCredentials, time.Duration, error) {
-	// Get a credentials secret from vault for the role
+	// An empty roleArn asks Vault for its default credentials.
 	var secretData map[string][]string
 	if roleArn != "" {
 		secretData = map[string][]string{
@@ -368,13 +384,11 @@ func (apc *AWSProviderConfig) readCredentials(ctx context.Context, client *vault
 		return nil, -1, errors.New("secret returned by vault client is nil")
 	}
 
-	// Convert the secret's lease duration into a time.Duration
 	leaseDuration := time.Duration(secret.LeaseDuration) * time.Second
 
-	// Get the expiration date of the lease from vault. This uses the
-	// parsed-secret call rather than a raw response: the raw helpers cancel the
-	// request context before returning, so reading the body afterwards races
-	// with that cancellation and intermittently fails with "context canceled".
+	// Read the lease expiry through the parsed-secret call. Reading a raw
+	// response body after its helper returns races with the helper cancelling
+	// the request context.
 	lookup, err := client.Logical().WriteWithContext(ctx, "sys/leases/lookup", map[string]interface{}{
 		"lease_id": secret.LeaseID,
 	})
@@ -403,7 +417,8 @@ func (apc *AWSProviderConfig) readCredentials(ctx context.Context, client *vault
 	}, leaseDuration, nil
 }
 
-// setupEndpoints adds a handler that serves the credentials at /credentials
+// setupEndpoints serves the default role over HTTP; IMDS profiles expose the
+// other roles.
 func (apc *AWSProviderConfig) setupEndpoints(r *mux.Router) {
 	r.HandleFunc("/credentials", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

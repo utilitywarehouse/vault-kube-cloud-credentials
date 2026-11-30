@@ -19,9 +19,8 @@ import (
 )
 
 // delayedLeaseLookupServer returns a fake vault that answers the STS read
-// immediately and sends the lease lookup response headers before the body.
-// Reading the lookup body after the call returns used to race with the client
-// cancelling the request context, producing "context canceled" on renewal.
+// immediately and delays the lease lookup body so renewal exercises the
+// parsed-secret path. Reading a raw body can race with context cancellation.
 func delayedLeaseLookupServer(t *testing.T) *httptest.Server {
 	t.Helper()
 

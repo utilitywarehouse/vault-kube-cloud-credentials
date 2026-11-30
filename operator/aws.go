@@ -34,18 +34,18 @@ path "{{ .Path }}/roles/{{ .Name }}" {
 }
 `
 
-// AWSRules are a collection of rules.
+// AWSRules is the allowlist of AWS roles each namespace may assume.
 type AWSRules []AWSRule
 
-// AWSRule restricts the arns that a service account can assume based on
-// patterns which match its namespace to an arn or arns
+// AWSRule allows a service account in a matching namespace to assume role ARNs
+// that match the configured role name and account ID patterns.
 type AWSRule struct {
 	NamespacePatterns []string `yaml:"namespacePatterns"`
 	RoleNamePatterns  []string `yaml:"roleNamePatterns"`
 	AccountIDs        []string `yaml:"accountIDs"`
 }
 
-// AWSOperatorConfig provides configuration when creating a new Operator
+// AWS is the operator configuration for the AWS secrets engine.
 type AWS struct {
 	DefaultTTL time.Duration
 	MinTTL     time.Duration
@@ -75,7 +75,7 @@ func (a *AWS) name() string {
 	return "aws"
 }
 
-// secretIdentityAnnotation returns
+// secretIdentityAnnotation returns the annotation that names the AWS role.
 func (a *AWS) secretIdentityAnnotation() string {
 	return awsRoleAnnotation
 }
@@ -120,6 +120,7 @@ func (a *AWS) secretTTL(serviceAccount *corev1.ServiceAccount) (time.Duration, e
 	return secretTTL, nil
 }
 
+// secretPayload writes the role list and TTL into the Vault AWS role.
 func (a *AWS) secretPayload(serviceAccount *corev1.ServiceAccount) (map[string]interface{}, error) {
 
 	secretTTL, err := a.secretTTL(serviceAccount)
@@ -161,6 +162,7 @@ func (a *AWS) renderPolicyTemplate(name string) (string, error) {
 	return policy.String(), nil
 }
 
+// allow reports whether the namespace may assume every ARN in roleArns.
 func (a *AWS) allow(namespace, roleArns string) (bool, error) {
 	arns, err := parseRoleARNs(roleArns)
 	if err != nil {
@@ -176,6 +178,9 @@ func (a *AWS) allow(namespace, roleArns string) (bool, error) {
 	return true, nil
 }
 
+// parseRoleARNs splits the annotation into ARNs. A comma starts a new ARN
+// only when the next part begins with arn:, so commas inside role names stay
+// part of the name.
 func parseRoleARNs(roleArns string) ([]string, error) {
 	parts := strings.Split(roleArns, ",")
 
@@ -210,10 +215,8 @@ func parseRoleARNs(roleArns string) ([]string, error) {
 	return parsed, nil
 }
 
-// allow returns true if there is a rule in the list of rules which allows
-// a service account in the given namespace to assume the given role. Rules are
-// evaluated in order and allow returns true for the first matching rule in the
-// list
+// allow reports whether a rule permits the namespace to assume roleArn.
+// Rules are evaluated in order; the first matching rule decides.
 func (ar AWSRules) allow(namespace, roleArn string) (bool, error) {
 	a, err := arn.Parse(roleArn)
 	if err != nil {

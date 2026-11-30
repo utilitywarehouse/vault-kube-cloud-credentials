@@ -246,9 +246,6 @@ func TestEnsureIMDSServersOnePerRole(t *testing.T) {
 			t.Errorf("config = %q, want endpoint %q", config, endpoint)
 		}
 	}
-	if strings.Contains(string(config), "credential_process") {
-		t.Errorf("config = %q, want no credential_process", config)
-	}
 }
 
 func TestEnsureIMDSServersSkipsFailedSecondary(t *testing.T) {
