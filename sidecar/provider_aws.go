@@ -6,11 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
-	"path/filepath"
 	"regexp"
-	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -67,7 +63,6 @@ type AWSProviderConfig struct {
 	creds      *AWSCredentials
 	roleStates map[string]awsRoleState
 	knownArns  []string
-	profiles   []string
 
 	imdsMu         sync.Mutex
 	imdsServers    map[string]*http.Server
@@ -78,14 +73,6 @@ type awsRoleState struct {
 	creds        *AWSCredentials
 	renewAt      time.Time
 	retryPending bool // a secondary role is waiting for its retry; renewAt is the retry time
-}
-
-type awsCredentialProcessFile struct {
-	Version         int    `json:"Version"`
-	AccessKeyID     string `json:"AccessKeyId"`
-	SecretAccessKey string `json:"SecretAccessKey"`
-	SessionToken    string `json:"SessionToken"`
-	Expiration      string `json:"Expiration"`
 }
 
 // renew retrieves credentials from vault for the secret indicated in
@@ -134,7 +121,7 @@ func (apc *AWSProviderConfig) renew(ctx context.Context, client *vault.Client) (
 		firstErr = errors.Join(firstErr, err)
 	}
 
-	if err := apc.writeCredentialFiles(roleArns, next); err != nil {
+	if err := apc.writeIMDSConfig(roleArns); err != nil {
 		firstErr = errors.Join(firstErr, err)
 	}
 
@@ -237,96 +224,6 @@ func (apc *AWSProviderConfig) nextRetry() (time.Duration, bool) {
 	}
 
 	return max(time.Until(next), 0), true
-}
-
-func (apc *AWSProviderConfig) writeCredentialFiles(roleArns []string, roleStates map[string]awsRoleState) error {
-	if apc.CredentialsDir == "" {
-		return nil
-	}
-
-	if apc.IMDSAddress != "" {
-		return apc.writeIMDSConfig(roleArns)
-	}
-
-	names := awsProfileNames(roleArns)
-
-	current := make([]string, 0, len(roleArns))
-	defaultProfile := ""
-	for i, roleArn := range roleArns {
-		c := roleStates[roleArn].creds
-		if c == nil {
-			continue
-		}
-
-		name := names[roleArn]
-		if err := writeCredentialFile(filepath.Join(apc.CredentialsDir, name+".json"), c); err != nil {
-			return err
-		}
-
-		if i == 0 && name != "default" {
-			defaultProfile = name
-		}
-
-		current = append(current, name)
-	}
-
-	sort.Strings(current)
-
-	config := awsCredentialsConfig(apc.CredentialsDir, defaultProfile, current)
-	if err := writeFileAtomically(filepath.Join(apc.CredentialsDir, "config"), config, payloadFileMode); err != nil {
-		return err
-	}
-
-	return apc.removeStaleProfiles(current)
-}
-
-func (apc *AWSProviderConfig) removeStaleProfiles(current []string) error {
-	apc.mu.RLock()
-	previous := apc.profiles
-	apc.mu.RUnlock()
-
-	for _, name := range previous {
-		if slices.Contains(current, name) {
-			continue
-		}
-
-		if err := os.Remove(filepath.Join(apc.CredentialsDir, name+".json")); err != nil && !os.IsNotExist(err) {
-			return err
-		}
-	}
-
-	apc.mu.Lock()
-	apc.profiles = current
-	apc.mu.Unlock()
-
-	return nil
-}
-
-func writeCredentialFile(path string, creds *AWSCredentials) error {
-	data, err := json.Marshal(awsCredentialProcessFile{
-		Version:         1,
-		AccessKeyID:     creds.AccessKeyID,
-		SecretAccessKey: creds.SecretAccessKey,
-		SessionToken:    creds.Token,
-		Expiration:      creds.Expiration.UTC().Format(time.RFC3339),
-	})
-	if err != nil {
-		return err
-	}
-
-	return writeFileAtomically(path, data, payloadFileMode)
-}
-
-func awsCredentialsConfig(dir, defaultProfile string, profiles []string) []byte {
-	sections := make([]string, 0, len(profiles)+1)
-	if defaultProfile != "" {
-		sections = append(sections, fmt.Sprintf("[profile default]\ncredential_process = cat %s\n", filepath.Join(dir, defaultProfile+".json")))
-	}
-	for _, name := range profiles {
-		sections = append(sections, fmt.Sprintf("[profile %s]\ncredential_process = cat %s\n", name, filepath.Join(dir, name+".json")))
-	}
-
-	return []byte(strings.Join(sections, "\n"))
 }
 
 func awsProfileNames(roleArns []string) map[string]string {

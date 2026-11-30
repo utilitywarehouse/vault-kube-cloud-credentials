@@ -385,14 +385,6 @@ func TestAWSRenewDefaultRoleFailureStillReadsSecondaries(t *testing.T) {
 		t.Errorf("secondary role credentials = %+v, want the secondary role credentials", secondary)
 	}
 
-	config, err := os.ReadFile(filepath.Join(apc.CredentialsDir, "config"))
-	if err != nil {
-		t.Fatalf("reading published config: %v", err)
-	}
-	if !strings.Contains(string(config), "[profile secondary]") {
-		t.Errorf("published config = %q, want a profile for the secondary role", config)
-	}
-
 	router := mux.NewRouter()
 	apc.setupEndpoints(router)
 
@@ -450,12 +442,18 @@ func TestAWSRenewDefaultFailureDoesNotBecomeReady(t *testing.T) {
 	}
 }
 
-func TestAWSRenewProfileFallbackWhenRoleArnsUnavailable(t *testing.T) {
+func TestAWSRenewEmptyRoleArnsIMDS(t *testing.T) {
 	f, client := newAWSFakeVault(t)
 	f.setRoleErr(http.StatusForbidden)
 
 	dir := t.TempDir()
-	apc := &AWSProviderConfig{Path: "aws", Role: "test-role", CredentialsDir: dir}
+	addr := freeAddress(t)
+	apc := &AWSProviderConfig{Path: "aws", Role: "test-role", CredentialsDir: dir, IMDSAddress: addr}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = apc.shutdown(ctx)
+	}()
 
 	leaseDuration, err := apc.renew(context.Background(), client)
 	if err != nil {
@@ -465,41 +463,16 @@ func TestAWSRenewProfileFallbackWhenRoleArnsUnavailable(t *testing.T) {
 		t.Errorf("renew duration = %v, want about an hour", leaseDuration)
 	}
 
-	wantConfig := fmt.Sprintf("[profile default]\ncredential_process = cat %s/default.json\n", dir)
 	config, err := os.ReadFile(filepath.Join(dir, "config"))
 	if err != nil {
 		t.Fatalf("reading published config: %v", err)
 	}
-	if string(config) != wantConfig {
-		t.Errorf("published config = %q, want %q", config, wantConfig)
+	wantEndpoint := "http://" + addr
+	if !strings.Contains(string(config), "[profile default]") || !strings.Contains(string(config), "ec2_metadata_service_endpoint = "+wantEndpoint) {
+		t.Errorf("published config = %q, want default profile at %s", config, wantEndpoint)
 	}
-
-	data, err := os.ReadFile(filepath.Join(dir, "default.json"))
-	if err != nil {
-		t.Fatalf("reading default profile: %v", err)
-	}
-	var file awsCredentialProcessFile
-	if err := json.Unmarshal(data, &file); err != nil {
-		t.Fatalf("decoding default profile: %v", err)
-	}
-	if file.Version != 1 || file.AccessKeyID != "AK" || file.SecretAccessKey != "secret" || file.SessionToken != "token" {
-		t.Errorf("default profile = %+v", file)
-	}
-}
-
-func TestAWSRenewProfileFallbackWriteFailure(t *testing.T) {
-	f, client := newAWSFakeVault(t)
-	f.setRoleErr(http.StatusForbidden)
-
-	parent := t.TempDir()
-	notDir := filepath.Join(parent, "not-a-dir")
-	if err := os.WriteFile(notDir, []byte("file"), 0600); err != nil {
-		t.Fatal(err)
-	}
-
-	apc := &AWSProviderConfig{Path: "aws", Role: "test-role", CredentialsDir: notDir}
-	if _, err := apc.renew(context.Background(), client); err == nil {
-		t.Fatal("renew succeeded, want a profile write error")
+	if _, err := os.Stat(filepath.Join(dir, "default.json")); !os.IsNotExist(err) {
+		t.Errorf("default.json was written in IMDS mode: %v", err)
 	}
 }
 
@@ -523,7 +496,7 @@ func TestAWSRenewSingleRoleUsesRoleARN(t *testing.T) {
 	}
 }
 
-func TestAWSRenewMultiRolePublishFailure(t *testing.T) {
+func TestAWSRenewIMDSWriteFailure(t *testing.T) {
 	_, client := newAWSFakeVault(t, primaryArn, secondaryArn)
 
 	parent := t.TempDir()
@@ -532,26 +505,17 @@ func TestAWSRenewMultiRolePublishFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	apc := &AWSProviderConfig{Path: "aws", Role: "test-role", CredentialsDir: notDir}
+	addr := freeAddress(t)
+	apc := &AWSProviderConfig{Path: "aws", Role: "test-role", CredentialsDir: notDir, IMDSAddress: addr}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = apc.shutdown(ctx)
+	}()
+
 	if _, err := apc.renew(context.Background(), client); err == nil {
-		t.Fatal("renew succeeded, want a profile write error")
+		t.Fatal("renew succeeded, want an IMDS config write error")
 	}
-}
-
-func TestAWSRenewSingleRolePublishFailure(t *testing.T) {
-	f, client := newAWSFakeVault(t, primaryArn)
-
-	parent := t.TempDir()
-	notDir := filepath.Join(parent, "not-a-dir")
-	if err := os.WriteFile(notDir, []byte("file"), 0600); err != nil {
-		t.Fatal(err)
-	}
-
-	apc := &AWSProviderConfig{Path: "aws", Role: "test-role", CredentialsDir: notDir}
-	if _, err := apc.renew(context.Background(), client); err == nil {
-		t.Fatal("renew succeeded, want a profile write error")
-	}
-	f.wantSTSCalls(t, primaryArn, 1)
 }
 
 func TestAWSRenewSingleRoleClearsRetryState(t *testing.T) {
@@ -731,86 +695,6 @@ func TestAWSRenewDuration(t *testing.T) {
 				t.Errorf("renew duration = %v, want about %v", duration, tt.wantDuration)
 			}
 		})
-	}
-}
-
-func TestAWSPublishCredentialFiles(t *testing.T) {
-	dir := t.TempDir()
-	apc := &AWSProviderConfig{Path: "aws", Role: "test-role", CredentialsDir: dir}
-
-	creds := map[string]awsRoleState{
-		primaryArn:   {creds: &AWSCredentials{AccessKeyID: "AKPRIMARY", SecretAccessKey: "secret", Token: "token", Expiration: time.Now().Add(time.Hour)}},
-		secondaryArn: {creds: &AWSCredentials{AccessKeyID: "AKSECONDARY", SecretAccessKey: "secret", Token: "token", Expiration: time.Now().Add(time.Hour)}},
-	}
-
-	unmanaged := filepath.Join(dir, "hand-written.json")
-	if err := os.WriteFile(unmanaged, []byte("keep"), 0600); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := apc.writeCredentialFiles([]string{secondaryArn, primaryArn}, creds); err != nil {
-		t.Fatalf("writeCredentialFiles: %v", err)
-	}
-
-	wantConfig := fmt.Sprintf("[profile default]\ncredential_process = cat %[1]s/secondary.json\n\n[profile primary]\ncredential_process = cat %[1]s/primary.json\n\n[profile secondary]\ncredential_process = cat %[1]s/secondary.json\n", dir)
-	config, err := os.ReadFile(filepath.Join(dir, "config"))
-	if err != nil {
-		t.Fatalf("reading published config: %v", err)
-	}
-	if string(config) != wantConfig {
-		t.Errorf("published config = %q, want %q", config, wantConfig)
-	}
-
-	for _, name := range []string{"primary", "secondary"} {
-		path := filepath.Join(dir, name+".json")
-		info, err := os.Stat(path)
-		if err != nil {
-			t.Fatalf("published %s credentials: %v", name, err)
-		}
-		if info.Mode().Perm() != payloadFileMode {
-			t.Errorf("%s.json mode = %o, want %o", name, info.Mode().Perm(), payloadFileMode)
-		}
-	}
-
-	data, err := os.ReadFile(filepath.Join(dir, "primary.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var file awsCredentialProcessFile
-	if err := json.Unmarshal(data, &file); err != nil {
-		t.Fatalf("decoding primary.json: %v", err)
-	}
-	if file.Version != 1 || file.AccessKeyID != "AKPRIMARY" || file.SecretAccessKey != "secret" || file.SessionToken != "token" {
-		t.Errorf("primary.json = %+v", file)
-	}
-
-	if err := apc.writeCredentialFiles([]string{primaryArn}, creds); err != nil {
-		t.Fatalf("writeCredentialFiles: %v", err)
-	}
-
-	if _, err := os.Stat(filepath.Join(dir, "secondary.json")); !os.IsNotExist(err) {
-		t.Errorf("secondary.json was not removed: %v", err)
-	}
-	if _, err := os.Stat(unmanaged); err != nil {
-		t.Errorf("unmanaged file was removed: %v", err)
-	}
-
-	dir = t.TempDir()
-	apc = &AWSProviderConfig{Path: "aws", Role: "test-role", CredentialsDir: dir}
-
-	if err := apc.writeCredentialFiles([]string{primaryArn, secondaryArn}, map[string]awsRoleState{
-		secondaryArn: {creds: &AWSCredentials{AccessKeyID: "AKSECONDARY", SecretAccessKey: "secret", Token: "token", Expiration: time.Now().Add(time.Hour)}},
-	}); err != nil {
-		t.Fatalf("writeCredentialFiles: %v", err)
-	}
-
-	wantNoDefault := fmt.Sprintf("[profile secondary]\ncredential_process = cat %s/secondary.json\n", dir)
-	config, err = os.ReadFile(filepath.Join(dir, "config"))
-	if err != nil {
-		t.Fatalf("reading published config: %v", err)
-	}
-	if string(config) != wantNoDefault {
-		t.Errorf("published config = %q, want %q", config, wantNoDefault)
 	}
 }
 

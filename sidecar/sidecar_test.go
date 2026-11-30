@@ -130,6 +130,7 @@ func TestRunDisableHTTP(t *testing.T) {
 			Path:           "aws",
 			Role:           "test-role",
 			CredentialsDir: dir,
+			IMDSAddress:    listenAddr,
 		},
 		KubeAuthPath:  "kubernetes",
 		KubeAuthRole:  "prod_aws_ns_sa",
@@ -165,9 +166,13 @@ func TestRunDisableHTTP(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 
-	if conn, err := net.DialTimeout("tcp", listenAddr, time.Second); err == nil {
-		conn.Close()
-		t.Errorf("something is listening on the provider address %s", listenAddr)
+	resp, err := http.Get("http://" + listenAddr + "/credentials")
+	if err != nil {
+		t.Fatalf("requesting the disabled credentials endpoint: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Errorf("credentials endpoint status = %d, want %d", resp.StatusCode, http.StatusNotFound)
 	}
 
 	cancel()

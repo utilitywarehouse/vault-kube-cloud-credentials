@@ -2,6 +2,31 @@ package main
 
 import "testing"
 
+func TestValidateAWSIMDSConfig(t *testing.T) {
+	tests := []struct {
+		name           string
+		credentialsDir string
+		imds           bool
+		listenAddr     string
+		wantErr        bool
+	}{
+		{name: "http without directory", listenAddr: "0.0.0.0:8098"},
+		{name: "http with directory", credentialsDir: "/etc/aws", listenAddr: "0.0.0.0:8098", wantErr: true},
+		{name: "imds without directory", imds: true, listenAddr: "127.0.0.1:8098", wantErr: true},
+		{name: "imds with non-loopback address", credentialsDir: "/etc/aws", imds: true, listenAddr: "0.0.0.0:8098", wantErr: true},
+		{name: "imds with loopback address", credentialsDir: "/etc/aws", imds: true, listenAddr: "127.0.0.1:8098"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateAWSIMDSConfig(tt.credentialsDir, tt.imds, tt.listenAddr)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("validateAWSIMDSConfig() error = %v, wantErr %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
 func TestEnvOr(t *testing.T) {
 	t.Setenv("VKCC_TEST_VALUE", "from-env")
 

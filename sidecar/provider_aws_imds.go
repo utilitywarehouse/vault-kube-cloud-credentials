@@ -259,7 +259,7 @@ func imdsAddress(baseIP net.IP, basePort, offset int) (string, error) {
 }
 
 func (apc *AWSProviderConfig) writeIMDSConfig(roleArns []string) error {
-	if len(roleArns) == 0 {
+	if apc.CredentialsDir == "" || apc.IMDSAddress == "" || len(roleArns) == 0 {
 		return nil
 	}
 

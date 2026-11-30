@@ -87,11 +87,10 @@ metadata:
 ```
 
 The order matters. By default, the sidecar serves the first ARN on
-`GET /credentials`. When `VKCC_AWS_CREDENTIALS_DIR` is set, it also writes that
-role as `[profile default]`. The operator rejects empty, invalid, and duplicate
-ARNs. It also checks every ARN against `aws.rules` for the namespace. If one
-isn't allowed, the operator doesn't admit the ServiceAccount and writes nothing
-to Vault.
+`GET /credentials`. In IMDS mode, the first ARN is also `[profile default]`.
+The operator rejects empty, invalid, and duplicate ARNs. It also checks every
+ARN against `aws.rules` for the namespace. If one isn't allowed, the operator
+doesn't admit the ServiceAccount and writes nothing to Vault.
 
 _GCP service account keys and access tokens have a default TTL of 1 hour._
 
@@ -241,18 +240,18 @@ credentials provider](https://docs.aws.amazon.com/sdkref/latest/guide/feature-co
 expects. Point `AWS_CONTAINER_CREDENTIALS_FULL_URI` at
 `http://127.0.0.1:8098/credentials` to use it.
 
-Set `VKCC_AWS_CREDENTIALS_DIR` to a writable directory and the sidecar also
-writes one JSON file per role, plus a shared `config` file with one AWS profile
-per role. Point the workload at `<dir>/config` with `AWS_CONFIG_FILE`, then
-choose a profile with `AWS_PROFILE`. Set `-disable-http` (or
-`VKCC_DISABLE_HTTP=true`) to serve profiles only; this needs
-`VKCC_AWS_CREDENTIALS_DIR`.
+To serve credentials through IMDS instead of the container-credentials
+endpoint, set `VKCC_AWS_CREDENTIALS_DIR` to a writable directory and set
+`-aws-imds` (or `VKCC_AWS_IMDS=true`). The sidecar writes a shared `config`
+file with an IMDS endpoint for each role; it does not write credential files
+and the workload does not need `sh` or `cat`. Point the workload at
+`<dir>/config` with `AWS_CONFIG_FILE`, then choose a profile with `AWS_PROFILE`.
 
 - **Several roles:** list more than one ARN in the ServiceAccount annotation.
   Put a comma between ARNs. A comma starts a new ARN only when the next part
   begins with `arn:`, so commas inside a role name still work. The first ARN is
   the default role: when HTTP is enabled, `GET /credentials` serves only that
-  role, and when profiles are enabled, they include every role that has
+  role, and in IMDS mode the generated profiles include every role that has
   credentials. If a secondary role fails, the sidecar keeps serving the default
   role and the other profiles. It retries the failed role within 3 minutes, or
   sooner if its credentials expire, and keeps serving any previous credentials
@@ -261,15 +260,14 @@ choose a profile with `AWS_PROFILE`. Set `-disable-http` (or
   `aws/roles/<name>`, the sidecar can't discover the ARNs. A role with one ARN
   still works: the sidecar falls back to Vault's default credentials. A role
   with several ARNs won't get credentials.
-- **Profiles:** when profiles are enabled, the first role has two profiles:
-  `default` and a profile named after the role. If the sidecar can't read the
-  role list, it creates only `default`. Each other role gets a profile named
-  after the last segment of its ARN. If two roles have the same name, the
-  sidecar adds the account ID or the role's position in the list to keep the
-  names unique.
-- **IMDS mode:** for workloads that cannot run `sh` and `cat`, set `-aws-imds`
-  (or `VKCC_AWS_IMDS=true`). IMDS mode reuses `-listen-address` (or
-  `VKCC_LISTEN_ADDRESS`), which must be an IPv4 loopback address, and starts one
+- **Profiles:** in IMDS mode, the first role has two profiles: `default` and a
+  profile named after the role. If the sidecar can't read the role list, it
+  creates only `default`. Each other role gets a profile named after the last
+  segment of its ARN. If two roles have the same name, the sidecar adds the
+  account ID or the role's position in the list to keep the names unique.
+- **IMDS mode:** set `-aws-imds` (or `VKCC_AWS_IMDS=true`). IMDS mode reuses
+  `-listen-address` (or `VKCC_LISTEN_ADDRESS`), which must be an IPv4 loopback
+  address, and starts one
   listener per role on successive loopback IPs at the same port: for example
   `127.0.0.1:8098`, `127.0.0.2:8098`, and so on. This avoids the operational
   port and the credentials HTTP port. The sidecar writes `config` with
@@ -285,10 +283,10 @@ choose a profile with `AWS_PROFILE`. Set `-disable-http` (or
 - **Setup:** the sidecar needs write access to `VKCC_AWS_CREDENTIALS_DIR`; the
   workload needs read access. The files are mode `0644` and the volume is
   pod-local, so every container can read them; `fsGroup` is not required.
-  `AWS_CONFIG_FILE` overrides any config file the workload already has. The
-  workload image needs `sh` and `cat` to run `credential_process`, unless it
-  uses IMDS mode. If you use boto3, set `AWS_DEFAULT_REGION`. Keep the Vault TTL
-  above 25 minutes.
+  Setting `VKCC_AWS_CREDENTIALS_DIR` without `-aws-imds` is rejected at
+  startup; the directory is only used in IMDS mode. `AWS_CONFIG_FILE`
+  overrides any config file the workload already has. If you use boto3, set
+  `AWS_DEFAULT_REGION`. Keep the Vault TTL above 25 minutes.
 
 ### GitHub
 
