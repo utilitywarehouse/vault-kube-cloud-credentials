@@ -43,6 +43,8 @@ func (apc *AWSProviderConfig) imdsAddress() string {
 	return apc.IMDSAddress
 }
 
+var errIMDSClosed = errors.New("aws imds is shut down")
+
 // ensureIMDSServers starts one loopback listener per role ARN. Each role keeps
 // its address for the lifetime of the sidecar: adding or reordering roles must
 // not make an existing address start serving a different role. A failure to
@@ -60,6 +62,10 @@ func (apc *AWSProviderConfig) ensureIMDSServers(roleArns []string, names map[str
 
 	apc.imdsMu.Lock()
 	defer apc.imdsMu.Unlock()
+
+	if apc.imdsClosed {
+		return errIMDSClosed
+	}
 
 	apc.imdsDefaultRole = roleArns[0]
 
@@ -100,6 +106,10 @@ func (apc *AWSProviderConfig) ensureIMDSServers(roleArns []string, names map[str
 
 // startIMDSServer starts one listener for roleArn. The caller holds imdsMu.
 func (apc *AWSProviderConfig) startIMDSServer(baseIP net.IP, basePort int, roleArn, roleName string) error {
+	if apc.imdsClosed {
+		return errIMDSClosed
+	}
+
 	offset, ok := apc.imdsOffsets[roleArn]
 	if !ok {
 		offset = apc.imdsNextOffset
@@ -160,12 +170,15 @@ func (apc *AWSProviderConfig) startIMDSServer(baseIP net.IP, basePort int, roleA
 // context is cancelled.
 func (apc *AWSProviderConfig) shutdown(ctx context.Context) error {
 	apc.imdsMu.Lock()
+	apc.imdsClosed = true
 	servers := apc.imdsServers
 	apc.imdsServers = nil
 	apc.imdsOffsets = nil
 	apc.imdsDefaultRole = ""
 	apc.imdsNextOffset = 0
 	apc.imdsMu.Unlock()
+
+	credentialsReady.Store(false)
 
 	var errs []error
 	for _, server := range servers {
@@ -336,6 +349,10 @@ func (apc *AWSProviderConfig) writeIMDSConfig(roleArns []string, names map[strin
 
 	apc.imdsMu.Lock()
 	defer apc.imdsMu.Unlock()
+
+	if apc.imdsClosed {
+		return errIMDSClosed
+	}
 
 	for _, roleArn := range roleArns {
 		server := apc.imdsServers[roleArn]

@@ -206,6 +206,35 @@ func TestParseIMDSAddress(t *testing.T) {
 	}
 }
 
+func TestIMDSShutdownPreventsRestart(t *testing.T) {
+	const roleArn = "arn:aws:iam::123456789012:role/primary"
+
+	basePort := freeTCPPort(t)
+	apc := &AWSProviderConfig{
+		CredentialsDir: t.TempDir(),
+		IMDSAddress:    fmt.Sprintf("127.0.0.1:%d", basePort),
+	}
+	roleArns := []string{roleArn}
+	names := awsProfileNames(roleArns)
+
+	if err := apc.ensureIMDSServers(roleArns, names); err != nil {
+		t.Fatalf("ensureIMDSServers: %v", err)
+	}
+	if err := apc.shutdown(context.Background()); err != nil {
+		t.Fatalf("shutdown: %v", err)
+	}
+
+	if err := apc.ensureIMDSServers(roleArns, names); err != errIMDSClosed {
+		t.Errorf("ensureIMDSServers after shutdown = %v, want %v", err, errIMDSClosed)
+	}
+	if err := apc.writeIMDSConfig(roleArns, names, true); err != errIMDSClosed {
+		t.Errorf("writeIMDSConfig after shutdown = %v, want %v", err, errIMDSClosed)
+	}
+	if len(apc.imdsServers) != 0 {
+		t.Errorf("restarted %d listeners after shutdown", len(apc.imdsServers))
+	}
+}
+
 func TestEnsureIMDSServersOnePerRole(t *testing.T) {
 	basePort := freeTCPPort(t)
 	roleArns := []string{

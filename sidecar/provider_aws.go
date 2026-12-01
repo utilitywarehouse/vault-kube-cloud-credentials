@@ -69,6 +69,7 @@ type AWSProviderConfig struct {
 	imdsOffsets     map[string]int
 	imdsDefaultRole string
 	imdsNextOffset  int
+	imdsClosed      bool
 }
 
 type awsRoleState struct {
