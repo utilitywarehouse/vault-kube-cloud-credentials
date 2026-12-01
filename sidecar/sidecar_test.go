@@ -88,7 +88,7 @@ func TestReloginRenewsCredentials(t *testing.T) {
 	}
 }
 
-func TestRunDisableHTTP(t *testing.T) {
+func TestRunIMDS(t *testing.T) {
 	t.Cleanup(func() {
 		credentialsReady.Store(false)
 	})
@@ -137,7 +137,6 @@ func TestRunDisableHTTP(t *testing.T) {
 		ListenAddress: listenAddr,
 		OpsAddress:    opsAddr,
 		TokenPath:     saTokenFile,
-		DisableHTTP:   true,
 	})
 	if err != nil {
 		t.Fatalf("New() = %v, want nil error", err)

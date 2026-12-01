@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	awsconfigv2 "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/aws/credentials"
 	"github.com/aws/aws-sdk-go/aws/credentials/ec2rolecreds"
@@ -280,6 +281,9 @@ func TestEnsureIMDSServersSkipsFailedSecondary(t *testing.T) {
 	if _, ok := apc.imdsServers[secondaryArn]; ok {
 		t.Error("secondary listener unexpectedly started")
 	}
+	if apc.imdsNextOffset != 1 {
+		t.Errorf("imdsNextOffset = %d, want 1 (failed listener must not consume an address)", apc.imdsNextOffset)
+	}
 
 	if err := apc.writeIMDSConfig([]string{primaryArn, secondaryArn}); err != nil {
 		t.Fatalf("writeIMDSConfig: %v", err)
@@ -413,6 +417,96 @@ func TestEnsureIMDSServersStableAcrossReorder(t *testing.T) {
 	}
 }
 
+func TestAWSIMDSProviderGoSDKV1SharedConfig(t *testing.T) {
+	const roleArn = "arn:aws:iam::123456789012:role/primary"
+
+	apc := &AWSProviderConfig{
+		roleStates: map[string]awsRoleState{
+			roleArn: {creds: &AWSCredentials{
+				AccessKeyID:     "AKIATEST",
+				SecretAccessKey: "secret",
+				Token:           "session",
+				Expiration:      time.Now().Add(time.Hour),
+			}},
+		},
+	}
+	server := httptest.NewServer(apc.imdsHandler(roleArn, "primary", "test-token"))
+	defer server.Close()
+
+	configPath := filepath.Join(t.TempDir(), "config")
+	config := fmt.Sprintf("[profile default]\nec2_metadata_service_endpoint = %s\nec2_metadata_service_endpoint_mode = IPv4\nec2_metadata_v1_disabled = true\n", server.URL)
+	if err := os.WriteFile(configPath, []byte(config), 0o600); err != nil {
+		t.Fatalf("writing shared config: %v", err)
+	}
+
+	t.Setenv("AWS_CONFIG_FILE", configPath)
+	t.Setenv("AWS_SDK_LOAD_CONFIG", "1")
+	t.Setenv("AWS_PROFILE", "default")
+	t.Setenv("AWS_REGION", "us-east-1")
+	t.Setenv("AWS_EC2_METADATA_DISABLED", "false")
+	t.Setenv("AWS_EC2_METADATA_SERVICE_ENDPOINT", "")
+	t.Setenv("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "")
+	t.Setenv("AWS_CONTAINER_CREDENTIALS_FULL_URI", "")
+
+	sess, err := session.NewSession()
+	if err != nil {
+		t.Fatalf("session.NewSession: %v", err)
+	}
+
+	provider := ec2rolecreds.NewCredentials(sess)
+	creds, err := provider.Get()
+	if err != nil {
+		t.Fatalf("provider.Get: %v", err)
+	}
+	if creds.AccessKeyID != "AKIATEST" || creds.SecretAccessKey != "secret" || creds.SessionToken != "session" {
+		t.Errorf("credentials = %+v", creds)
+	}
+}
+
+func TestAWSIMDSProviderGoSDKV2SharedConfig(t *testing.T) {
+	const roleArn = "arn:aws:iam::123456789012:role/primary"
+
+	apc := &AWSProviderConfig{
+		roleStates: map[string]awsRoleState{
+			roleArn: {creds: &AWSCredentials{
+				AccessKeyID:     "AKIATEST",
+				SecretAccessKey: "secret",
+				Token:           "session",
+				Expiration:      time.Now().Add(time.Hour),
+			}},
+		},
+	}
+	server := httptest.NewServer(apc.imdsHandler(roleArn, "primary", "test-token"))
+	defer server.Close()
+
+	configPath := filepath.Join(t.TempDir(), "config")
+	config := fmt.Sprintf("[profile default]\nec2_metadata_service_endpoint = %s\nec2_metadata_service_endpoint_mode = IPv4\nec2_metadata_v1_disabled = true\n", server.URL)
+	if err := os.WriteFile(configPath, []byte(config), 0o600); err != nil {
+		t.Fatalf("writing shared config: %v", err)
+	}
+
+	t.Setenv("AWS_CONFIG_FILE", configPath)
+	t.Setenv("AWS_PROFILE", "default")
+	t.Setenv("AWS_REGION", "us-east-1")
+	t.Setenv("AWS_EC2_METADATA_DISABLED", "false")
+	t.Setenv("AWS_EC2_METADATA_SERVICE_ENDPOINT", "")
+	t.Setenv("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "")
+	t.Setenv("AWS_CONTAINER_CREDENTIALS_FULL_URI", "")
+
+	cfg, err := awsconfigv2.LoadDefaultConfig(context.Background())
+	if err != nil {
+		t.Fatalf("LoadDefaultConfig: %v", err)
+	}
+
+	creds, err := cfg.Credentials.Retrieve(context.Background())
+	if err != nil {
+		t.Fatalf("Credentials.Retrieve: %v", err)
+	}
+	if creds.AccessKeyID != "AKIATEST" || creds.SecretAccessKey != "secret" || creds.SessionToken != "session" {
+		t.Errorf("credentials = %+v", creds)
+	}
+}
+
 func TestAWSIMDSProviderGoSDKV1(t *testing.T) {
 	const roleArn = "arn:aws:iam::123456789012:role/primary"
 
@@ -510,7 +604,9 @@ func TestIMDSAddress(t *testing.T) {
 		{name: "second role", host: "127.0.0.1", port: 8100, offset: 1, want: "127.0.0.2:8100"},
 		{name: "non-default loopback", host: "127.0.0.10", port: 8100, offset: 2, want: "127.0.0.12:8100"},
 		{name: "last loopback", host: "127.0.0.254", port: 8100, offset: 1, want: "127.0.0.255:8100"},
-		{name: "past last loopback", host: "127.0.0.255", port: 8100, offset: 1, wantErr: true},
+		{name: "carry into third octet", host: "127.0.0.255", port: 8100, offset: 1, want: "127.0.1.0:8100"},
+		{name: "carry across octets", host: "127.0.0.1", port: 8100, offset: 256, want: "127.0.1.1:8100"},
+		{name: "past last loopback", host: "127.255.255.255", port: 8100, offset: 1, wantErr: true},
 		{name: "negative offset", host: "127.0.0.1", port: 8100, offset: -1, wantErr: true},
 		{name: "not IPv4", host: "::1", port: 8100, wantErr: true},
 	}

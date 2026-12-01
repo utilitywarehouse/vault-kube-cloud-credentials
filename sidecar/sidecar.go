@@ -27,7 +27,6 @@ type Config struct {
 	ListenAddress  string
 	OpsAddress     string
 	TokenPath      string
-	DisableHTTP    bool
 }
 
 // Sidecar provides the basic functionality for retrieving credentials using the
@@ -91,6 +90,7 @@ func (s *Sidecar) Run(ctx context.Context) error {
 	rnd := rand.New(rand.NewSource(int64(time.Now().Nanosecond())))
 
 	ready := make(chan bool, 1)
+	imds := s.imdsEnabled()
 
 	go func() {
 		firstRun := true
@@ -155,7 +155,7 @@ func (s *Sidecar) Run(ctx context.Context) error {
 
 	// Serve provider endpoints
 	var providerSrv *http.Server
-	if !s.DisableHTTP {
+	if !imds {
 		providerSrv = &http.Server{
 			Addr:         s.ListenAddress,
 			ReadTimeout:  5 * time.Second,
@@ -173,7 +173,7 @@ func (s *Sidecar) Run(ctx context.Context) error {
 		// credentials
 		<-ready
 
-		if s.DisableHTTP {
+		if imds {
 			credentialsReady.Store(true)
 			return
 		}
@@ -222,6 +222,13 @@ func (s *Sidecar) Run(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// imdsEnabled reports whether the provider serves credentials through IMDS
+// instead of the HTTP credentials endpoint.
+func (s *Sidecar) imdsEnabled() bool {
+	p, ok := s.ProviderConfig.(interface{ imdsAddress() string })
+	return ok && p.imdsAddress() != ""
 }
 
 // renew the credentials

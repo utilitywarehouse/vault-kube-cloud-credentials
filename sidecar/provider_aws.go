@@ -66,6 +66,8 @@ type AWSProviderConfig struct {
 
 	imdsMu         sync.Mutex
 	imdsServers    map[string]*http.Server
+	imdsNames      map[string]string
+	imdsConfig     string
 	imdsNextOffset int
 }
 

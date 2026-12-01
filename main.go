@@ -263,7 +263,6 @@ func main() {
 			OpsAddress:     *flagSidecarOpsAddr,
 			ProviderConfig: pc,
 			TokenPath:      *flagSidecarKubeTokenPath,
-			DisableHTTP:    *flagSidecarAWSIMDS,
 		}
 
 		s, err := sidecar.New(sidecarConfig)

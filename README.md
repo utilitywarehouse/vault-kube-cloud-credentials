@@ -281,6 +281,19 @@ If you omit `AWS_PROFILE`, the SDK uses the `default` profile.
   `AWS_SDK_LOAD_CONFIG=1` for Go SDK v1. A role-list change only adds or removes
   listeners and rewrites the config; existing roles keep their addresses. Restart
   the workload to pick up added or removed profiles.
+- **Trust boundary:** loopback and the IMDSv2 token keep other pods and plain
+  HTTP requests out; they do not isolate containers in the pod. Every container
+  can mint a token and read every role, and `hostNetwork` or privileged mode
+  removes the loopback boundary. Treat the pod as the trust boundary.
+- **SDK support:** the generated config uses `ec2_metadata_service_endpoint`.
+  Check that the workload's SDK and version support it. An SDK that ignores it
+  falls back to `169.254.169.254`; if that endpoint is reachable, it can use the
+  node role. Pin a supported SDK and test the workload's credential source.
+- **Region and existing config:** the generated file has no region or other
+  settings. Set `AWS_REGION` (and `AWS_DEFAULT_REGION` for boto3). `AWS_CONFIG_FILE`
+  points at VKCC's file, so it replaces any existing shared config; VKCC does not
+  merge the two. Move other settings to environment variables or stop using the
+  workload's config file.
 - **Setup:** the sidecar needs write access to `VKCC_AWS_CREDENTIALS_DIR`; the
   workload needs read access. The `config` file is mode `0644` and the volume
   is pod-local, so every container can read it; `fsGroup` is not required. The
