@@ -27,7 +27,6 @@ type Config struct {
 	ListenAddress  string
 	OpsAddress     string
 	TokenPath      string
-	DisableHTTP    bool
 }
 
 // Sidecar provides the basic functionality for retrieving credentials using the
@@ -91,6 +90,7 @@ func (s *Sidecar) Run(ctx context.Context) error {
 	rnd := rand.New(rand.NewSource(int64(time.Now().Nanosecond())))
 
 	ready := make(chan bool, 1)
+	imds := s.imdsEnabled()
 
 	go func() {
 		firstRun := true
@@ -155,7 +155,7 @@ func (s *Sidecar) Run(ctx context.Context) error {
 
 	// Serve provider endpoints
 	var providerSrv *http.Server
-	if !s.DisableHTTP {
+	if !imds {
 		providerSrv = &http.Server{
 			Addr:         s.ListenAddress,
 			ReadTimeout:  5 * time.Second,
@@ -165,19 +165,7 @@ func (s *Sidecar) Run(ctx context.Context) error {
 		r := mux.NewRouter()
 		s.ProviderConfig.setupEndpoints(r)
 
-		// Instrument the handler with logging and metrics
-		ir := instrumentHandlerLogging(
-			promhttp.InstrumentHandlerInFlight(promRequestsInFlight,
-				promhttp.InstrumentHandlerDuration(promRequestsDuration,
-					promhttp.InstrumentHandlerCounter(promRequests,
-						promhttp.InstrumentHandlerResponseSize(promResponseSize,
-							promhttp.InstrumentHandlerRequestSize(promRequestSize, r),
-						),
-					),
-				),
-			),
-		)
-		providerSrv.Handler = ir
+		providerSrv.Handler = instrumentHandler(r)
 	}
 
 	go func() {
@@ -185,8 +173,9 @@ func (s *Sidecar) Run(ctx context.Context) error {
 		// credentials
 		<-ready
 
-		if s.DisableHTTP {
-			credentialsReady.Store(true)
+		if imds {
+			// The IMDS config writer owns readiness for this mode: it reports
+			// ready only after the listeners and config are usable.
 			return
 		}
 
@@ -219,6 +208,14 @@ func (s *Sidecar) Run(ctx context.Context) error {
 			}
 		}
 
+		if shutdown, ok := s.ProviderConfig.(interface{ shutdown(context.Context) error }); ok {
+			ctxWtoIMDS, cancelWtoIMDS := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancelWtoIMDS()
+			if err := shutdown.shutdown(ctxWtoIMDS); err != nil {
+				return err
+			}
+		}
+
 		ctxWto2, cancelWto2 := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancelWto2()
 		if err := opsSrv.Shutdown(ctxWto2); err != nil {
@@ -226,6 +223,13 @@ func (s *Sidecar) Run(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// imdsEnabled reports whether the provider serves credentials through IMDS
+// instead of the HTTP credentials endpoint.
+func (s *Sidecar) imdsEnabled() bool {
+	p, ok := s.ProviderConfig.(interface{ imdsAddress() string })
+	return ok && p.imdsAddress() != ""
 }
 
 // renew the credentials
@@ -308,6 +312,21 @@ type responseLogger struct {
 func (rl *responseLogger) WriteHeader(code int) {
 	rl.code = code
 	rl.ResponseWriter.WriteHeader(code)
+}
+
+// instrumentHandler wraps a http.Handler with logging and metrics.
+func instrumentHandler(next http.Handler) http.Handler {
+	return instrumentHandlerLogging(
+		promhttp.InstrumentHandlerInFlight(promRequestsInFlight,
+			promhttp.InstrumentHandlerDuration(promRequestsDuration,
+				promhttp.InstrumentHandlerCounter(promRequests,
+					promhttp.InstrumentHandlerResponseSize(promResponseSize,
+						promhttp.InstrumentHandlerRequestSize(promRequestSize, next),
+					),
+				),
+			),
+		),
+	)
 }
 
 // instrumentHandlerLogging wraps a http.Handler with logging
