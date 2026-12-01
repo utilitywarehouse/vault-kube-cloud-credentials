@@ -64,11 +64,11 @@ type AWSProviderConfig struct {
 	roleStates map[string]awsRoleState
 	knownArns  []string
 
-	imdsMu         sync.Mutex
-	imdsServers    map[string]*http.Server
-	imdsNames      map[string]string
-	imdsConfig     string
-	imdsNextOffset int
+	imdsMu          sync.Mutex
+	imdsServers     map[string]*http.Server
+	imdsOffsets     map[string]int
+	imdsDefaultRole string
+	imdsNextOffset  int
 }
 
 type awsRoleState struct {
@@ -121,11 +121,13 @@ func (apc *AWSProviderConfig) renew(ctx context.Context, client *vault.Client) (
 	apc.roleStates = next
 	apc.mu.Unlock()
 
-	if err := apc.ensureIMDSServers(roleArns); err != nil {
+	names := awsProfileNames(roleArns)
+	defaultReady := next[roleArns[0]].creds != nil
+	if err := apc.ensureIMDSServers(roleArns, names); err != nil {
 		firstErr = errors.Join(firstErr, err)
 	}
 
-	if err := apc.writeIMDSConfig(roleArns); err != nil {
+	if err := apc.writeIMDSConfig(roleArns, names, defaultReady); err != nil {
 		firstErr = errors.Join(firstErr, err)
 	}
 

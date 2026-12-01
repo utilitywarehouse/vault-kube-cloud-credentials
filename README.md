@@ -278,9 +278,12 @@ If you omit `AWS_PROFILE`, the SDK uses the `default` profile.
   `AWS_PROFILE`. The sidecar requires `VKCC_AWS_CREDENTIALS_DIR`, binds only to
   loopback, and requires an IMDSv2 token on credential requests.
   Do not set `AWS_EC2_METADATA_DISABLED` in these workloads, and set
-  `AWS_SDK_LOAD_CONFIG=1` for Go SDK v1. A role-list change only adds or removes
-  listeners and rewrites the config; existing roles keep their addresses. Restart
-  the workload to pick up added or removed profiles.
+  `AWS_SDK_LOAD_CONFIG=1` for Go SDK v1. Unset
+  `AWS_CONTAINER_CREDENTIALS_FULL_URI` and
+  `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`: SDKs prefer the container
+  credentials provider over IMDS and will not fall back. A role-list change only
+  adds or removes listeners and rewrites the config; existing roles keep their
+  addresses. Restart the workload to pick up added or removed profiles.
 - **Trust boundary:** loopback and the IMDSv2 token keep other pods and plain
   HTTP requests out; they do not isolate containers in the pod. Every container
   can mint a token and read every role, and `hostNetwork` or privileged mode

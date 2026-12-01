@@ -205,8 +205,15 @@ func main() {
 			}
 
 			if err := validateAWSIMDSConfig(credentialsDir, *flagSidecarAWSIMDS, *flagSidecarListenAddr); err != nil {
-				log.Error(err, "invalid AWS IMDS configuration")
+				log.Error(err, "invalid AWS configuration")
 				os.Exit(1)
+			}
+			if *flagSidecarAWSIMDS {
+				for _, name := range []string{"AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"} {
+					if os.Getenv(name) != "" {
+						log.Info("warning: container credential environment variable is set; SDKs prefer it over IMDS", "env", name)
+					}
+				}
 			}
 			if *flagSidecarAWSIMDS {
 				awsConfig.IMDSAddress = *flagSidecarListenAddr

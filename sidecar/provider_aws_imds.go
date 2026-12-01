@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -42,34 +43,13 @@ func (apc *AWSProviderConfig) imdsAddress() string {
 	return apc.IMDSAddress
 }
 
-// imdsProfileNamesLocked returns the profile names for the current role list.
-// The caller holds imdsMu. Names are reused until the role list changes so a
-// renewal does not repeat collision resolution.
-func (apc *AWSProviderConfig) imdsProfileNamesLocked(roleArns []string) map[string]string {
-	if len(apc.imdsNames) == len(roleArns) {
-		complete := true
-		for _, roleArn := range roleArns {
-			if _, ok := apc.imdsNames[roleArn]; !ok {
-				complete = false
-				break
-			}
-		}
-		if complete {
-			return apc.imdsNames
-		}
-	}
-
-	apc.imdsNames = awsProfileNames(roleArns)
-	return apc.imdsNames
-}
-
 // ensureIMDSServers starts one loopback listener per role ARN. Each role keeps
 // its address for the lifetime of the sidecar: adding or reordering roles must
 // not make an existing address start serving a different role. A failure to
 // start the default listener is fatal; a failed secondary listener is skipped
 // and retried on the next renewal.
-func (apc *AWSProviderConfig) ensureIMDSServers(roleArns []string) error {
-	if apc.IMDSAddress == "" {
+func (apc *AWSProviderConfig) ensureIMDSServers(roleArns []string, names map[string]string) error {
+	if apc.IMDSAddress == "" || len(roleArns) == 0 {
 		return nil
 	}
 
@@ -81,10 +61,13 @@ func (apc *AWSProviderConfig) ensureIMDSServers(roleArns []string) error {
 	apc.imdsMu.Lock()
 	defer apc.imdsMu.Unlock()
 
-	names := apc.imdsProfileNamesLocked(roleArns)
+	apc.imdsDefaultRole = roleArns[0]
 
 	if apc.imdsServers == nil {
 		apc.imdsServers = make(map[string]*http.Server, len(roleArns))
+	}
+	if apc.imdsOffsets == nil {
+		apc.imdsOffsets = make(map[string]int, len(roleArns))
 	}
 
 	for roleArn, server := range apc.imdsServers {
@@ -101,8 +84,9 @@ func (apc *AWSProviderConfig) ensureIMDSServers(roleArns []string) error {
 			continue
 		}
 
-		if err := apc.startIMDSServer(baseIP, basePort, roleArn, names[roleArn], i == 0); err != nil {
+		if err := apc.startIMDSServer(baseIP, basePort, roleArn, names[roleArn]); err != nil {
 			if i == 0 {
+				credentialsReady.Store(false)
 				return err
 			}
 
@@ -115,8 +99,13 @@ func (apc *AWSProviderConfig) ensureIMDSServers(roleArns []string) error {
 }
 
 // startIMDSServer starts one listener for roleArn. The caller holds imdsMu.
-func (apc *AWSProviderConfig) startIMDSServer(baseIP net.IP, basePort int, roleArn, roleName string, isDefault bool) error {
-	addr, err := imdsAddress(baseIP, basePort, apc.imdsNextOffset)
+func (apc *AWSProviderConfig) startIMDSServer(baseIP net.IP, basePort int, roleArn, roleName string) error {
+	offset, ok := apc.imdsOffsets[roleArn]
+	if !ok {
+		offset = apc.imdsNextOffset
+	}
+
+	addr, err := imdsAddress(baseIP, basePort, offset)
 	if err != nil {
 		return err
 	}
@@ -131,6 +120,11 @@ func (apc *AWSProviderConfig) startIMDSServer(baseIP net.IP, basePort int, roleA
 		return fmt.Errorf("listen for aws imds on %s: %w", addr, err)
 	}
 
+	if !ok {
+		apc.imdsOffsets[roleArn] = offset
+		apc.imdsNextOffset++
+	}
+
 	server := &http.Server{
 		Addr:              addr,
 		Handler:           apc.imdsHandler(roleArn, roleName, token),
@@ -139,7 +133,6 @@ func (apc *AWSProviderConfig) startIMDSServer(baseIP net.IP, basePort int, roleA
 		IdleTimeout:       5 * time.Second,
 	}
 	apc.imdsServers[roleArn] = server
-	apc.imdsNextOffset++
 
 	go func() {
 		log.Info("aws imds server is listening", "address", server.Addr)
@@ -150,14 +143,13 @@ func (apc *AWSProviderConfig) startIMDSServer(baseIP net.IP, basePort int, roleA
 			apc.imdsMu.Lock()
 			if apc.imdsServers[roleArn] == server {
 				delete(apc.imdsServers, roleArn)
+				if apc.imdsDefaultRole == roleArn {
+					// The endpoint the workload's default profile points at is
+					// gone; stop reporting ready until a later renewal restarts it.
+					credentialsReady.Store(false)
+				}
 			}
 			apc.imdsMu.Unlock()
-
-			if isDefault {
-				// The endpoint the workload's default profile points at is
-				// gone; stop reporting ready until a later renewal restarts it.
-				credentialsReady.Store(false)
-			}
 		}
 	}()
 
@@ -170,8 +162,8 @@ func (apc *AWSProviderConfig) shutdown(ctx context.Context) error {
 	apc.imdsMu.Lock()
 	servers := apc.imdsServers
 	apc.imdsServers = nil
-	apc.imdsNames = nil
-	apc.imdsConfig = ""
+	apc.imdsOffsets = nil
+	apc.imdsDefaultRole = ""
 	apc.imdsNextOffset = 0
 	apc.imdsMu.Unlock()
 
@@ -313,24 +305,28 @@ func imdsAddress(baseIP net.IP, basePort, offset int) (string, error) {
 	if ip == nil {
 		return "", fmt.Errorf("aws imds address %q is not an IPv4 address", baseIP)
 	}
+	if !ip.IsLoopback() {
+		return "", fmt.Errorf("aws imds address %q is not a loopback address", baseIP)
+	}
+	ip = slices.Clone(ip)
 	if offset < 0 {
 		return "", fmt.Errorf("aws imds address %q has negative role offset %d", baseIP, offset)
 	}
 
 	const lastLoopback = uint32(127)<<24 | 255<<16 | 255<<8 | 255
-	base := uint32(ip[0])<<24 | uint32(ip[1])<<16 | uint32(ip[2])<<8 | uint32(ip[3])
+	base := binary.BigEndian.Uint32(ip)
 	next := uint64(base) + uint64(offset)
 	if next > uint64(lastLoopback) {
 		return "", fmt.Errorf("aws imds address %q has no loopback IP for role %d", baseIP, offset)
 	}
 
-	ip = net.IPv4(byte(next>>24), byte(next>>16), byte(next>>8), byte(next)).To4()
+	binary.BigEndian.PutUint32(ip, uint32(next))
 	return net.JoinHostPort(ip.String(), strconv.Itoa(basePort)), nil
 }
 
 // writeIMDSConfig writes the shared config that points each profile at its
 // role's IMDS listener.
-func (apc *AWSProviderConfig) writeIMDSConfig(roleArns []string) error {
+func (apc *AWSProviderConfig) writeIMDSConfig(roleArns []string, names map[string]string, defaultReady bool) error {
 	if apc.CredentialsDir == "" || apc.IMDSAddress == "" || len(roleArns) == 0 {
 		return nil
 	}
@@ -341,12 +337,11 @@ func (apc *AWSProviderConfig) writeIMDSConfig(roleArns []string) error {
 	apc.imdsMu.Lock()
 	defer apc.imdsMu.Unlock()
 
-	names := apc.imdsProfileNamesLocked(roleArns)
-
 	for _, roleArn := range roleArns {
 		server := apc.imdsServers[roleArn]
 		if server == nil || server.Addr == "" {
 			if roleArn == defaultRole {
+				credentialsReady.Store(false)
 				return fmt.Errorf("no aws imds listener for default role %q", roleArn)
 			}
 
@@ -358,18 +353,18 @@ func (apc *AWSProviderConfig) writeIMDSConfig(roleArns []string) error {
 	}
 
 	config := awsIMDSConfig(endpoints, names[defaultRole])
-	if string(config) == apc.imdsConfig {
-		// The listeners and role list have not changed; avoid rewriting the
-		// same file on every renewal.
-		credentialsReady.Store(true)
-		return nil
-	}
-
 	if err := writeFileAtomically(filepath.Join(apc.CredentialsDir, "config"), config, payloadFileMode); err != nil {
+		credentialsReady.Store(false)
 		return err
 	}
 
-	apc.imdsConfig = string(config)
+	if !defaultReady {
+		// The listener exists, but the default profile would return 503. Keep
+		// readiness false until a renewal obtains credentials.
+		credentialsReady.Store(false)
+		return nil
+	}
+
 	credentialsReady.Store(true)
 	return nil
 }

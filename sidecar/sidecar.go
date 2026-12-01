@@ -174,7 +174,8 @@ func (s *Sidecar) Run(ctx context.Context) error {
 		<-ready
 
 		if imds {
-			credentialsReady.Store(true)
+			// The IMDS config writer owns readiness for this mode: it reports
+			// ready only after the listeners and config are usable.
 			return
 		}
 
